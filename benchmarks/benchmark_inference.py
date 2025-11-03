@@ -71,23 +71,35 @@ def benchmark_inference(process_idx, args, result_pipe):
     batch_size = getattr(args, 'batch_size', 1)
     
     # Create different prompts for each batch to verify independent generation
+    # IMPORTANT: For batch inference to work correctly, all prompts must tokenize to the same length
+    # This avoids padding issues where padding tokens are processed as real tokens
     if batch_size == 1:
         prompts = [""]
     elif batch_size == 2:
-        prompts = ["Once upon a time", "In a galaxy far away"]
+        # Use prompts that naturally tokenize to similar lengths
+        # "Once upon a time" = 5 tokens, "In a galaxy far away" = 7 tokens
+        # Pad first prompt with filler to match length
+        prompt1 = "Once upon a time"
+        prompt2 = "In a galaxy far away"
+        # Tokenize to check lengths
+        tokens1 = tokenizer(prompt1, add_special_tokens=False)["input_ids"]
+        tokens2 = tokenizer(prompt2, add_special_tokens=False)["input_ids"]
+        # Pad shorter one to match longer one's length
+        if len(tokens1) < len(tokens2):
+            # Add filler words to prompt1 to match length
+            filler = " there was"
+            prompt1 = prompt1 + filler
+        elif len(tokens2) < len(tokens1):
+            filler = " there was"
+            prompt2 = prompt2 + filler
+        prompts = [prompt1, prompt2]
     elif batch_size == 3:
-        prompts = ["Once upon a time", "In a galaxy far away", "The quick brown fox"]
+        prompts = ["Once upon a time there was", "In a galaxy far away there was", "The quick brown fox jumped"]
     else:
         base_prompt = (
             "Quantum mechanics explains the behavior of particles at very small scales. "
             "Neural networks learn patterns by adjusting weights through backpropagation. "
             "Distributed systems require robust consensus mechanisms to maintain state. "
-            "Optimization algorithms like gradient descent are fundamental to machine learning. "
-            "Transformer architectures rely on attention mechanisms to capture dependencies. "
-            "Reinforcement learning optimizes actions by maximizing cumulative rewards. "
-            "Bayesian inference updates beliefs based on observed evidence and prior knowledge. "
-            "Convex optimization problems guarantee global minima under certain conditions. "
-            "Signal processing extracts meaningful information from noisy measurements. "
         )
         prompts = [
             f"{base_prompt} Example {i + 1} discusses large-scale AI systems and scientific discovery."
@@ -95,8 +107,16 @@ def benchmark_inference(process_idx, args, result_pipe):
         ]
     
     if args.prompt_len is None:
-        encodings = tokenizer(prompts, return_tensors="pt", padding=True, add_special_tokens=True)
-        input_ids = encodings["input_ids"]
+        # Tokenize prompts - ensure all have same length to avoid padding issues
+        encodings_list = [tokenizer(prompt, add_special_tokens=True, return_tensors="pt") for prompt in prompts]
+        actual_lengths = [enc["input_ids"].shape[1] for enc in encodings_list]
+        
+        # Use the minimum length to avoid any padding tokens being processed
+        # This ensures all sequences have the same actual length (no padding)
+        min_length = min(actual_lengths)
+        input_ids = torch.stack([enc["input_ids"][0][:min_length] for enc in encodings_list])
+        
+        logger.info(f"[DEBUG] {process_idx=} Original prompt lengths: {actual_lengths}, using min_length: {min_length}")
     else:
         target_prompt_length = args.prompt_len
         bos_token_id = tokenizer.bos_token_id

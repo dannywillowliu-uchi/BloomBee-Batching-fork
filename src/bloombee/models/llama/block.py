@@ -554,45 +554,21 @@ class OptimizedLlamaDecoderLayer(LlamaDecoderLayer):
                             # logger.info(f"after format past_key: {past_key.shape}")
                             #   Optimized: Use reshape instead of permute+contiguous+view
                             # reshape() will avoid copy when possible
-                            past_k_new = past_key.permute(2, 0, 1, 3).reshape(s, b * h, d)
-                            past_v_new = past_value.permute(2, 0, 1, 3).reshape(s, b * h, d)
-                            # logger.info(f"past_key: {past_k_new.shape}")
-                            self.cache_read_buf[0][0].store((past_k_new, past_v_new))
+                            # Split past cache across GPU batches if batch_size > gpu_batch_size
+                            gpu_batch_size = self.policy.gpu_batch_size
+                            left = k * gpu_batch_size
+                            right = min((k + 1) * gpu_batch_size, b)
+                            if left < right:
+                                past_key_k = past_key[left:right]  # (gpu_batch_size, h, s, d)
+                                past_value_k = past_value[left:right]  # (gpu_batch_size, h, s, d)
+                                past_k_new = past_key_k.permute(2, 0, 1, 3).reshape(s, (right - left) * h, d)
+                                past_v_new = past_value_k.permute(2, 0, 1, 3).reshape(s, (right - left) * h, d)
+                                # logger.info(f"past_key: {past_k_new.shape}")
+                                self.cache_read_buf[0][k].store((past_k_new, past_v_new))
 
                         # log_mem(f"[Layer:{self.layer_id}] before self_attn layer={j} i={i} k={k}")
                         layer_output = self.compute_layer(i, j, k, position_ids=position_ids, generated_tokens_num=generated_tokens_num)
                         # log_mem(f"[Layer:{self.layer_id}] after self_attn/MLP layer={j} i={i} k={k}")
-
-                        if j == 0:
-                            k_new, v_new = self.cache_write_buf[0][0].pop()
-
-                            # Support compressed KV: decompress to torch.Tensor when needed
-                            try:
-                                from bloombee.flexgen_utils.pytorch_backend import DeviceType
-                                def to_torch_tensor(x):
-                                    # If FlexGen compressed tensor, decompress
-                                    if hasattr(x, 'device') and (
-                                        getattr(getattr(x, 'device', None), 'device_type', None) == DeviceType.COMPRESSED
-                                        or (hasattr(x, 'data') and isinstance(getattr(x, 'data'), tuple) and len(getattr(x, 'data')) == 3)
-                                    ):
-                                        return x.device.decompress(x)
-                                    # If FlexGen TorchTensor, return underlying torch tensor
-                                    return getattr(x, 'data', x)
-                                k_new_tensor = to_torch_tensor(k_new)
-                                v_new_tensor = to_torch_tensor(v_new)
-                            except Exception:
-                                # Fallback to raw data if decompress pathway is unavailable
-                                k_new_tensor = getattr(k_new, 'data', k_new)
-                                v_new_tensor = getattr(v_new, 'data', v_new)
-                            # Backend expects new_kvs shapes:
-                            #   key:   (b*h, d, s)
-                            #   value: (b*h, s, d)
-                            key = k_new_tensor.permute(1, 2, 0)  # → (b*h, d, s)
-                            value = v_new_tensor.permute(1, 0, 2)  # → (b*h, s, d)
-                            # print(f"decoder, k_new shaped for backend: {key.shape}, v_new: {value.shape}")
-                            past_key_value = (key, value)
-
-                            self.cache_write_buf[0][0].store((k_new, v_new))
 
                     # print(f"forward, layer_output: {layer_output}")
                     #   Optimized: Avoid clone if not necessary
@@ -609,6 +585,67 @@ class OptimizedLlamaDecoderLayer(LlamaDecoderLayer):
         else:
             hidden_states = torch.cat(final_outputs, dim=0)
         # print(f"final hidden_states: {hidden_states}")
+
+        # Collect KV cache from all GPU batches for the first layer (j=0)
+        # and concatenate them along the batch dimension
+        if use_cache:
+            kv_keys = []
+            kv_values = []
+            for k in range(self.num_gpu_batches):
+                k_new, v_new = self.cache_write_buf[0][k].pop()
+                
+                # Support compressed KV: decompress to torch.Tensor when needed
+                try:
+                    from bloombee.flexgen_utils.pytorch_backend import DeviceType
+                    def to_torch_tensor(x):
+                        # If FlexGen compressed tensor, decompress
+                        if hasattr(x, 'device') and (
+                            getattr(getattr(x, 'device', None), 'device_type', None) == DeviceType.COMPRESSED
+                            or (hasattr(x, 'data') and isinstance(getattr(x, 'data'), tuple) and len(getattr(x, 'data')) == 3)
+                        ):
+                            return x.device.decompress(x)
+                        # If FlexGen TorchTensor, return underlying torch tensor
+                        return getattr(x, 'data', x)
+                    k_new_tensor = to_torch_tensor(k_new)
+                    v_new_tensor = to_torch_tensor(v_new)
+                except Exception:
+                    # Fallback to raw data if decompress pathway is unavailable
+                    k_new_tensor = getattr(k_new, 'data', k_new)
+                    v_new_tensor = getattr(v_new, 'data', v_new)
+                
+                # Backend expects new_kvs shapes:
+                #   key:   (b*h, d, s)
+                #   value: (b*h, s, d)
+                # Current shapes from FlexGen: (s, b*h, d) or similar
+                # Convert to (b*h, d, s) for key and (b*h, s, d) for value
+                if k_new_tensor.ndim == 3:
+                    s_new, bh_k, d_k = k_new_tensor.shape
+                    # Permute from (s, b*h, d) to (b*h, d, s)
+                    key_k = k_new_tensor.permute(1, 2, 0)  # → (b*h, d, s)
+                else:
+                    # Already in correct format or needs different handling
+                    key_k = k_new_tensor.permute(1, 2, 0) if k_new_tensor.ndim == 3 else k_new_tensor
+                
+                if v_new_tensor.ndim == 3:
+                    s_new, bh_v, d_v = v_new_tensor.shape
+                    # Permute from (s, b*h, d) to (b*h, s, d)
+                    value_k = v_new_tensor.permute(1, 0, 2)  # → (b*h, s, d)
+                else:
+                    # Already in correct format or needs different handling
+                    value_k = v_new_tensor.permute(1, 0, 2) if v_new_tensor.ndim == 3 else v_new_tensor
+                
+                kv_keys.append(key_k)
+                kv_values.append(value_k)
+            
+            # Concatenate along the batch dimension (dim=0 for b*h dimension)
+            if kv_keys:
+                key_combined = torch.cat(kv_keys, dim=0)  # Concatenate b*h dimensions
+                value_combined = torch.cat(kv_values, dim=0)  # Concatenate b*h dimensions
+                past_key_value = (key_combined, value_combined)
+            else:
+                past_key_value = None
+        else:
+            past_key_value = None
 
         outputs = (hidden_states, past_key_value)
         # log_mem(f"[Layer:{self.layer_id}] forward(end) out_shape={hidden_states.shape}")

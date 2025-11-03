@@ -222,11 +222,13 @@ class KVCacheManager:
         k_pkv = _to_pkv(k_sbh)
         v_pkv = _to_pkv(v_sbh)
 
-        # Optional: reorder batch by hypo_ids
-        # if hypo_ids is not None:
-        #     # hypo_ids: shape (B,)
-        #     k_pkv = k_pkv.index_select(0, hypo_ids)
-        #     v_pkv = v_pkv.index_select(0, hypo_ids)
+        # Reorder batch by hypo_ids if provided (for beam search or batch sequence tracking)
+        if hypo_ids is not None:
+            # hypo_ids: shape (B,) - indices to reorder the batch dimension
+            # Only reorder if hypo_ids is not a dummy tensor and has elements
+            if hypo_ids.numel() > 0 and hypo_ids.numel() == B:
+                k_pkv = k_pkv.index_select(0, hypo_ids)
+                v_pkv = v_pkv.index_select(0, hypo_ids)
         return k_pkv, v_pkv
 
 
